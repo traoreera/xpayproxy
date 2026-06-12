@@ -1,0 +1,29 @@
+name: xpay
+version: 0.1.0
+author: ""
+description: Plugin company
+framework_version: ">=2.0"
+execution_mode: trusted
+entry_point: src/main.py
+
+# xlicense doit être chargé avant : le seed (on_load) appelle xlicense par IPC.
+# auth doit être chargé avant : on émet rbac.declare → Orchauth doit écouter.
+# (Règle : tout plugin avec un bloc rbac DOIT requires: auth.)
+requires:
+  - name: xlicense
+    version: ">=0.1.0"
+  - name: auth
+    version: ">=0.1.0"
+
+# ── Déclaration RBAC : permissions exposées par ce plugin (namespace "xpay") ──
+# Agrégées par Orchauth via l'event rbac.declare au démarrage.
+rbac:
+  grants:
+    - name: "xpay:billing:read"
+      description: "Consulter la facturation et les abonnements"
+      tenant_grantable: true
+      group: "Facturation"
+    - name: "xpay:billing:manage"
+      description: "Lancer des paiements et gérer les abonnements"
+      tenant_grantable: true
+      group: "Facturation"
