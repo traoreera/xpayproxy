@@ -1,10 +1,18 @@
 from __future__ import annotations
 from typing import Any, Callable, Awaitable
 from fastapi import HTTPException
+from sqlalchemy.exc import IntegrityError
 from xcore.kernel.api import AuthPayload
 from xcore.sdk import get_logger
 from extensions.xpay.providers.base import PaymentStatus as StripePaymentStatus
-from ..models import PaymentStatus, SubscriptionRecord, SubscriptionStatus, PaymentSession
+from ..models import (
+    PaymentStatus,
+    ProcessedWebhookEvent,
+    StripeRefKind,
+    SubscriptionRecord,
+    SubscriptionStatus,
+    PaymentSession,
+)
 from ..repositories.payment import PaymentSessionRepository
 from ..repositories.subscription import SubscriptionRepository
 from ..events import XPayEvents
@@ -158,6 +166,42 @@ class PaymentService:
         except Exception:
             return None
 
+    async def resolve_customer_email(
+        self, tenant_id: str, license_id: str | None = None, user_id: str | None = None,
+    ) -> str | None:
+        """
+        Résout l'email Stripe d'un tenant depuis des sources fiables, jamais
+        depuis un paramètre de requête non authentifié (audit xpayproxy
+        Constat 1). Ordre de résolution :
+          1. Le dernier abonnement Stripe du tenant — scopé à `license_id` si
+             fourni, pour ne pas mélanger les emails de deux licences d'un même
+             tenant multi-licence.
+          2. Le dernier paiement one-time du tenant, même logique de scope.
+          3. Le profil de l'utilisateur authentifié (`xauth.get_user`), pour un
+             tenant qui n'a encore aucun historique Stripe (premier achat).
+        """
+        subs = await self.sub_repo.get_by_tenant(tenant_id)
+        if license_id:
+            subs = [s for s in subs if s.license_id == license_id] or subs
+        if subs:
+            return subs[0].customer_email
+
+        payments = await self.pay_repo.get_by_tenant(tenant_id)
+        if license_id:
+            payments = [p for p in payments if p.license_id == license_id] or payments
+        for p in payments:
+            if p.customer_email:
+                return p.customer_email
+
+        if user_id and self.caller:
+            try:
+                result = await self.caller("auth", "xauth.get_user", {"user_id": user_id})
+                user = result.get("user") or {}
+                return user.get("email")
+            except Exception:
+                return None
+        return None
+
     async def require_tenant_access(self, user: AuthPayload, tenant_id: str) -> None:
         if "admin:*" in user.get("permissions", []):
             return
@@ -200,6 +244,37 @@ class PaymentService:
         d = event.data
         et = event.event_type
 
+        # Déduplication — Stripe peut redélivrer un même événement (retries
+        # réseau, timeouts côté récepteur). On marque l'event.id AVANT de
+        # traiter quoi que ce soit et on force un flush immédiat : une
+        # redélivrance concurrente ou différée lève une IntegrityError sur la
+        # clé primaire, détectée ici, avant tout effet de bord IPC vers
+        # xlicense (audit xpayproxy Constat 2). Le marqueur et les effets du
+        # webhook partagent la même transaction — commit conjoint côté route,
+        # jamais l'un sans l'autre.
+        stripe_event_id = None
+        try:
+            stripe_event_id = (event.raw or {}).get("id")
+        except AttributeError:
+            stripe_event_id = None
+
+        if stripe_event_id:
+            self.session.add(ProcessedWebhookEvent(id=stripe_event_id, event_type=et))
+            try:
+                await self.session.flush()
+            except IntegrityError:
+                await self.session.rollback()
+                logger.info(
+                    "[xpayproxy] Webhook Stripe déjà traité, ignoré : event_id=%s type=%s",
+                    stripe_event_id, et,
+                )
+                return
+        else:
+            logger.warning(
+                "[xpayproxy] Événement Stripe sans event.id — déduplication impossible pour type=%s",
+                et,
+            )
+
         if et == "payment.succeeded":
             session_id = d.get("object_id")
             record = await self.pay_repo.set_status(
@@ -211,10 +286,16 @@ class PaymentService:
             )
             tenant_id = getattr(record, "tenant_id", None) if record else None
             if record and record.license_id:
+                # `record.product_id` contient un price_id pour un abonnement,
+                # un product_id pour un achat one-time (`stripe_kind`
+                # distingue les deux) — auparavant toujours passé en tant que
+                # `product_id`, ce qui faisait échouer silencieusement
+                # resolve_plan() pour tout abonnement (audit Constat 5, bug 2).
                 await self._apply_plan_or_activate(
                     record.license_id,
-                    "Paiement one-time validé via webhook",
-                    product_id=record.product_id,
+                    "Paiement validé via webhook",
+                    price_id=record.product_id if record.stripe_kind == StripeRefKind.PRICE else None,
+                    product_id=record.product_id if record.stripe_kind == StripeRefKind.PRODUCT else None,
                 )
             if self.events:
                 await self.events.payment_succeeded(

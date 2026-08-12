@@ -10,13 +10,14 @@ from extensions.xpay.providers.base import (
     SubscriptionStatus as StripeSubscriptionStatus,
 )
 
-from ..models import PaymentSession, PaymentStatus, SubscriptionStatus
+from ..models import PaymentSession, PaymentStatus, StripeRefKind, SubscriptionStatus
 from ..schemas import (
     BillingCheckoutRequest,
     CheckoutRequest,
     PortalRequest,
     SubscribeRequest,
 )
+from ..templating import render
 
 
 # Route de rebond https (préfixe plugin /app/xpay inclus : Stripe revient sur
@@ -38,8 +39,46 @@ def _wrap_deeplink(path: str) -> str:
     return path
 
 
-def build_payments_router(plugin) -> APIRouter:
+def _is_allowed_return_path(path: str, allowed_origins: frozenset[str]) -> bool:
+    """
+    Valide un success_path/cancel_path/return_path fourni par le CLIENT avant
+    qu'il ne devienne le success_url/cancel_url Stripe (StripeProvider._callback_url
+    joint tel quel toute URL absolue, sans aucune vérification d'hôte — seul le
+    schéma était contrôlé jusqu'ici, via _wrap_deeplink/_ALLOWED_RETURN_SCHEMES).
+    Sans ce contrôle, `success_path=https://evil.com/...` renverrait le
+    navigateur vers un site tiers après paiement, avec le session_id Stripe en
+    query string (open-redirect — même défaut que le callback OAuth corrigé
+    côté auth, voir utils/deeplink.py::is_allowed_redirect_target).
+
+    - chemin relatif (pas de schéma) → toujours autorisé, résolu contre le
+      domaine Stripe configuré (StripeProvider._domain(), déjà de confiance).
+    - schéma non http(s) (erp://, app://...) → toujours autorisé ici, validé
+      séparément par _wrap_deeplink + billing_return (_ALLOWED_RETURN_SCHEMES).
+    - schéma http/https → autorisé seulement si l'origine (scheme+host+port)
+      est le domaine configuré ou dans la liste blanche XPAY_WEB_REDIRECT_ORIGINS.
+    """
+    parts = urlsplit(path)
+    if not parts.scheme or parts.scheme not in ("http", "https"):
+        return True
+    origin = f"{parts.scheme}://{parts.netloc}"
+    return origin in allowed_origins
+
+
+def build_payments_router(
+    plugin, web_redirect_origins: frozenset[str] = frozenset()
+) -> APIRouter:
     router = APIRouter(tags=["payments"])
+
+    def _allowed_origins() -> frozenset[str]:
+        return frozenset({plugin.xpay.provider._domain()}) | web_redirect_origins
+
+    def _require_allowed_return(path: str) -> None:
+        if not _is_allowed_return_path(path, _allowed_origins()):
+            parts = urlsplit(path)
+            raise HTTPException(
+                status_code=400,
+                detail=f"Origine de retour non autorisée : '{parts.scheme}://{parts.netloc}'.",
+            )
 
     @router.get("/upgrade")
     async def upgrade_redirect(
@@ -47,17 +86,36 @@ def build_payments_router(plugin) -> APIRouter:
         license_id: str | None = None,
         price_id: str | None = None,
         product_id: str | None = None,
-        customer_email: str | None = None,
         success_path: str = "/success",
         cancel_path: str = "/cancel",
+        current_user: AuthPayload = Depends(get_current_user),
     ):
+        """
+        Auparavant accessible sans authentification, avec un `customer_email`
+        fourni en clair par l'appelant : un attaquant connaissant l'email d'un
+        client cible pouvait obtenir l'URL de son portail de facturation Stripe
+        pour n'importe quel tenant suspendu (audit xpayproxy Constat 1). Exige
+        désormais un accès vérifié au tenant, et ne dérive plus jamais l'email
+        d'un paramètre non authentifié — uniquement de l'abonnement/paiement
+        Stripe réellement associé à ce tenant (et à cette licence si plusieurs
+        licences existent pour le même tenant).
+        """
+        _require_allowed_return(success_path)
+        _require_allowed_return(cancel_path)
+
         async with plugin._db.session() as session:
             service = plugin.get_payment_service(session)
+            await service.require_tenant_access(current_user, tenant_id)
+
             lic = await service.get_tenant_license(tenant_id)
             state = lic.get("state") if lic else None
             resolved_license_id = license_id or (lic.get("id") if lic else None)
             if resolved_license_id:
                 resolved_license_id = str(resolved_license_id)
+
+            customer_email = await service.resolve_customer_email(
+                tenant_id, license_id=resolved_license_id, user_id=current_user["sub"],
+            )
 
             if state == "suspended" and customer_email:
                 try:
@@ -74,7 +132,7 @@ def build_payments_router(plugin) -> APIRouter:
                     if not customer_email:
                         raise HTTPException(
                             status_code=400,
-                            detail="customer_email requis pour un abonnement",
+                            detail="Impossible de résoudre l'email du client pour cet abonnement.",
                         )
                     result: CheckoutResult = await plugin.xpay.subcribe(
                         price_id=price_id,
@@ -112,6 +170,7 @@ def build_payments_router(plugin) -> APIRouter:
                     tenant_id=tenant_id,
                     license_id=resolved_license_id,
                     product_id=price_id or product_id or "",
+                    stripe_kind=StripeRefKind.PRICE if price_id else StripeRefKind.PRODUCT,
                 )
             )
             await session.commit()
@@ -123,6 +182,9 @@ def build_payments_router(plugin) -> APIRouter:
         body: CheckoutRequest,
         current_user: AuthPayload = Depends(get_current_user),
     ) -> dict:
+        _require_allowed_return(body.success_path)
+        _require_allowed_return(body.cancel_path)
+
         async with plugin._db.session() as session:
             service = plugin.get_payment_service(session)
             await service.require_tenant_access(current_user, body.tenant_id)
@@ -146,6 +208,7 @@ def build_payments_router(plugin) -> APIRouter:
                     tenant_id=body.tenant_id,
                     license_id=body.license_id,
                     product_id=body.product_id,
+                    stripe_kind=StripeRefKind.PRODUCT,
                 )
             )
             await session.commit()
@@ -200,6 +263,9 @@ def build_payments_router(plugin) -> APIRouter:
         body: SubscribeRequest,
         current_user: AuthPayload = Depends(get_current_user),
     ) -> dict:
+        _require_allowed_return(body.success_path)
+        _require_allowed_return(body.cancel_path)
+
         async with plugin._db.session() as session:
             service = plugin.get_payment_service(session)
             await service.require_tenant_access(current_user, body.tenant_id)
@@ -225,6 +291,7 @@ def build_payments_router(plugin) -> APIRouter:
                     tenant_id=body.tenant_id,
                     license_id=body.license_id,
                     product_id=body.price_id,
+                    stripe_kind=StripeRefKind.PRICE,
                 )
             )
             await session.commit()
@@ -349,6 +416,7 @@ def build_payments_router(plugin) -> APIRouter:
 
     @router.post("/portal")
     async def billing_portal(body: PortalRequest) -> dict:
+        _require_allowed_return(body.return_path)
         try:
             url: str = await plugin.xpay.provider.create_portal(
                 customer_email=body.customer_email,
@@ -370,6 +438,9 @@ def build_payments_router(plugin) -> APIRouter:
         les price_id Stripe). Le serveur choisit Checkout one-time ou Subscription
         selon le billing_mode du plan.
         """
+        _require_allowed_return(body.success_path)
+        _require_allowed_return(body.cancel_path)
+
         async with plugin._db.session() as session:
             service = plugin.get_payment_service(session)
             await service.require_tenant_access(current_user, body.tenant_id)
@@ -446,6 +517,7 @@ def build_payments_router(plugin) -> APIRouter:
                     tenant_id=body.tenant_id,
                     license_id=license_id,
                     product_id=product_ref or "",
+                    stripe_kind=StripeRefKind.PRICE if mode == "subscription" else StripeRefKind.PRODUCT,
                 )
             )
             await session.commit()
@@ -489,16 +561,19 @@ def build_payments_router(plugin) -> APIRouter:
             sep = "&" if "?" in deeplink else "?"
             deeplink = f"{deeplink}{sep}{urlencode({'session_id': session_id})}"
 
-        # HTML + JS : plus fiable que RedirectResponse pour un schéma custom,
-        # avec un lien de secours si l'ouverture automatique échoue.
-        html = (
-            "<!doctype html><html><head><meta charset='utf-8'>"
-            f"<meta http-equiv='refresh' content='0;url={deeplink}'>"
-            "<title>Redirection…</title></head><body>"
-            f"<script>window.location.replace({deeplink!r});</script>"
-            f"<p>Redirection vers l'application… "
-            f"<a href='{deeplink}'>Cliquez ici si rien ne se passe.</a></p>"
-            "</body></html>"
+        # Rendu Jinja2 (autoescape HTML + `tojson` pour le contexte JS) plutôt
+        # que la concaténation de chaînes précédente : seul le schéma de
+        # `target` était vérifié, pas le reste de l'URL — un guillemet simple
+        # dans `target` sortait de l'attribut `href='...'` et injectait du
+        # HTML/JS arbitraire (audit xpayproxy Constat 3). Même moteur que
+        # `xauth/services/email/base.py`.
+        html = render(
+            "billing_return",
+            {
+                "title": "Redirection…",
+                "message": "Redirection vers l'application…",
+                "deep_link": deeplink,
+            },
         )
         return HTMLResponse(content=html)
 

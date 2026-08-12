@@ -25,6 +25,22 @@ class SubscriptionStatus(str, enum.Enum):
     PAST_DUE = "past_due"
 
 
+class StripeRefKind(str, enum.Enum):
+    """Nature de la référence Stripe stockée dans `PaymentSession.product_id`.
+
+    Cette colonne stocke historiquement un `price_xxx` (abonnement) ou un
+    `prod_xxx` (achat one-time) selon le mode de checkout — sans que rien ne
+    distingue les deux au moment de la lecture. Le webhook `payment.succeeded`
+    passait systématiquement cette valeur en tant que `product_id` à
+    `resolve_plan()`, qui échoue silencieusement pour un abonnement (recherche
+    par `stripe_product_id` d'une valeur qui est en fait un `price_id`) —
+    audit xpayproxy Constat 5, bug 2.
+    """
+
+    PRICE = "price"
+    PRODUCT = "product"
+
+
 class PaymentSession(Base):
     """Trace chaque session de paiement one-time créée via Stripe Checkout."""
 
@@ -37,6 +53,11 @@ class PaymentSession(Base):
         String(64), nullable=True, index=True
     )
     product_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    # Nature de `product_id` (price_xxx vs prod_xxx) — indispensable pour que
+    # le webhook sache appeler resolve_plan(price_id=...) ou (product_id=...).
+    stripe_kind: Mapped[StripeRefKind] = mapped_column(
+        SqlEnum(StripeRefKind), nullable=False, default=StripeRefKind.PRODUCT
+    )
     status: Mapped[PaymentStatus] = mapped_column(
         SqlEnum(PaymentStatus), nullable=False, default=PaymentStatus.PENDING
     )
@@ -85,4 +106,26 @@ class SubscriptionRecord(Base):
         server_default=func.now(),
         onupdate=func.now(),
         nullable=False,
+    )
+
+
+class ProcessedWebhookEvent(Base):
+    """Marque chaque événement Stripe déjà traité (déduplication de webhook).
+
+    Stripe redélivre parfois un même événement (retries réseau, timeouts côté
+    récepteur) — sans cette table, `dispatch_webhook` ré-appliquait l'effet
+    (ex. `license_renew`) à chaque redélivrance. La clé primaire (`event.id`
+    Stripe, ex. `evt_xxx`) garantit l'unicité au niveau DB : une tentative de
+    ré-insertion lève une `IntegrityError` détectée à `flush()`, avant que le
+    moindre effet de bord (IPC vers xlicense) ne soit exécuté pour ce doublon.
+    Audit xpayproxy Constat 2.
+    """
+
+    __tablename__ = "pay_processed_webhook_events"
+
+    # Stripe event ID (evt_xxx) — clé primaire, garantit l'unicité du traitement.
+    id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    event_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
     )
