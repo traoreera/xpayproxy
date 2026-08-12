@@ -15,6 +15,18 @@ requires:
   - name: auth
     version: ">=0.1.0"
 
+envconfiguration:
+  inject: true
+  env_file: .env
+
+env:
+  # Origines https autorisées comme cible de retour (success_path/cancel_path/
+  # return_path) pour un frontend web, en plus du domaine Stripe configuré
+  # (ext.xpay.domain dans integration.yaml). Liste séparée par des virgules,
+  # ex. "https://app.orchestra.io,https://staging.orchestra.io". Vide par
+  # défaut — voir routes/payments.py::_is_allowed_return_path.
+  XPAY_WEB_REDIRECT_ORIGINS: "${XPAY_WEB_REDIRECT_ORIGINS}"
+
 # ── Déclaration RBAC : permissions exposées par ce plugin (namespace "xpay") ──
 # Agrégées par Orchauth via l'event rbac.declare au démarrage.
 rbac:

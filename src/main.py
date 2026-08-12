@@ -31,8 +31,19 @@ class Plugin(IPCCommands, AutoDispatchMixin, TrustedBase):
         async with self._db.engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
 
+        # Origines https autorisées comme cible de retour (success_path/
+        # cancel_path/return_path) pour un frontend web — vide par défaut :
+        # seuls le domaine Stripe configuré (PayConfig.domain) et les deep-links
+        # erp:// fonctionnent tant qu'aucune origine web n'est déclarée ici.
+        # Voir routes/payments.py::_is_allowed_return_path.
+        env = self.ctx.env
+        raw_web_origins = env.get("XPAY_WEB_REDIRECT_ORIGINS") or ""
+        web_redirect_origins = frozenset(
+            origin.strip() for origin in raw_web_origins.split(",") if origin.strip()
+        )
+
         # Enregistrement des routes
-        self.app = build_router(self)
+        self.app = build_router(self, web_redirect_origins=web_redirect_origins)
         
         # Bus d'événements xpayproxy (domain events → autres plugins)
         self._events = XPayEvents(self.ctx.events)
