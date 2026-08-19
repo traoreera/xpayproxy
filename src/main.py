@@ -45,8 +45,15 @@ class Plugin(IPCCommands, AutoDispatchMixin, TrustedBase):
         # Enregistrement des routes
         self.app = build_router(self, web_redirect_origins=web_redirect_origins)
         
-        # Bus d'événements xpayproxy (domain events → autres plugins)
-        self._events = XPayEvents(self.ctx.events)
+        # Bus d'événements xpayproxy (domain events → autres plugins) —
+        # ext.websocket optionnel, absent dans un déploiement qui ne le
+        # déclare pas ne doit pas empêcher le chargement du plugin.
+        ws = None
+        try:
+            ws = self.get_service("ext.websocket")
+        except Exception as exc:
+            logger.warning("[xpayproxy] ext.websocket indisponible : %s", exc)
+        self._events = XPayEvents(self.ctx.events, ws=ws)
 
         # Enregistrement des events
         register_events(self)

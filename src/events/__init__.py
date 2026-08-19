@@ -22,8 +22,9 @@ if TYPE_CHECKING:
 
 
 class XPayEvents:
-    def __init__(self, bus: "EventBus") -> None:
+    def __init__(self, bus: "EventBus", ws: Any = None) -> None:
         self._bus = bus
+        self._ws = ws
 
     async def emit(self, name: str, data: dict[str, Any]) -> None:
         if self._bus is None:
@@ -33,6 +34,18 @@ class XPayEvents:
         except Exception as exc:
             logger.warning("XPayEvents.emit(%s) ignoré : %s", name, exc)
 
+    async def _ws_broadcast(self, event: str, data: dict[str, Any]) -> None:
+        """Diffusion best-effort sur le canal 'xpayproxy' — un paiement
+        confirmé ou un abonnement qui change de statut doit apparaître en
+        temps réel côté client (même garanties que xlicense/xcompany/xstock :
+        jamais bloquant, jamais d'exception propagée à l'appelant)."""
+        if self._ws is None:
+            return
+        try:
+            await self._ws.broadcast(channel="xpayproxy", event=event, data=data)
+        except Exception:
+            pass
+
     async def payment_succeeded(
         self,
         tenant_id: str | None,
@@ -41,13 +54,15 @@ class XPayEvents:
         currency: str | None = None,
         customer_email: str | None = None,
     ) -> None:
-        await self.emit(PAYMENT_SUCCEEDED, {
+        data = {
             "tenant_id": tenant_id,
             "session_id": session_id,
             "amount": amount,
             "currency": currency,
             "customer_email": customer_email,
-        })
+        }
+        await self.emit(PAYMENT_SUCCEEDED, data)
+        await self._ws_broadcast("PAYMENT_SUCCEEDED", data)
 
     async def payment_failed(
         self,
@@ -55,18 +70,22 @@ class XPayEvents:
         session_id: str | None = None,
         subscription_id: str | None = None,
     ) -> None:
-        await self.emit(PAYMENT_FAILED, {
+        data = {
             "tenant_id": tenant_id,
             "session_id": session_id,
             "subscription_id": subscription_id,
-        })
+        }
+        await self.emit(PAYMENT_FAILED, data)
+        await self._ws_broadcast("PAYMENT_FAILED", data)
 
     async def payment_expired(
         self,
         session_id: str | None,
         tenant_id: str | None = None,
     ) -> None:
-        await self.emit(PAYMENT_EXPIRED, {"session_id": session_id, "tenant_id": tenant_id})
+        data = {"session_id": session_id, "tenant_id": tenant_id}
+        await self.emit(PAYMENT_EXPIRED, data)
+        await self._ws_broadcast("PAYMENT_EXPIRED", data)
 
     async def subscription_created(
         self,
@@ -74,11 +93,13 @@ class XPayEvents:
         subscription_id: str,
         plan_id: str | None = None,
     ) -> None:
-        await self.emit(SUBSCRIPTION_CREATED, {
+        data = {
             "tenant_id": tenant_id,
             "subscription_id": subscription_id,
             "plan_id": plan_id,
-        })
+        }
+        await self.emit(SUBSCRIPTION_CREATED, data)
+        await self._ws_broadcast("SUBSCRIPTION_CREATED", data)
 
     async def subscription_updated(
         self,
@@ -86,41 +107,49 @@ class XPayEvents:
         subscription_id: str,
         plan_id: str | None = None,
     ) -> None:
-        await self.emit(SUBSCRIPTION_UPDATED, {
+        data = {
             "tenant_id": tenant_id,
             "subscription_id": subscription_id,
             "plan_id": plan_id,
-        })
+        }
+        await self.emit(SUBSCRIPTION_UPDATED, data)
+        await self._ws_broadcast("SUBSCRIPTION_UPDATED", data)
 
     async def subscription_cancelled(
         self,
         tenant_id: str | None,
         subscription_id: str,
     ) -> None:
-        await self.emit(SUBSCRIPTION_CANCELLED, {
+        data = {
             "tenant_id": tenant_id,
             "subscription_id": subscription_id,
-        })
+        }
+        await self.emit(SUBSCRIPTION_CANCELLED, data)
+        await self._ws_broadcast("SUBSCRIPTION_CANCELLED", data)
 
     async def subscription_paused(
         self,
         tenant_id: str | None,
         subscription_id: str,
     ) -> None:
-        await self.emit(SUBSCRIPTION_PAUSED, {
+        data = {
             "tenant_id": tenant_id,
             "subscription_id": subscription_id,
-        })
+        }
+        await self.emit(SUBSCRIPTION_PAUSED, data)
+        await self._ws_broadcast("SUBSCRIPTION_PAUSED", data)
 
     async def subscription_resumed(
         self,
         tenant_id: str | None,
         subscription_id: str,
     ) -> None:
-        await self.emit(SUBSCRIPTION_RESUMED, {
+        data = {
             "tenant_id": tenant_id,
             "subscription_id": subscription_id,
-        })
+        }
+        await self.emit(SUBSCRIPTION_RESUMED, data)
+        await self._ws_broadcast("SUBSCRIPTION_RESUMED", data)
 
     async def invoice_paid(
         self,
@@ -128,11 +157,13 @@ class XPayEvents:
         subscription_id: str,
         period_end: Any = None,
     ) -> None:
-        await self.emit(INVOICE_PAID, {
+        data = {
             "tenant_id": tenant_id,
             "subscription_id": subscription_id,
             "period_end": period_end,
-        })
+        }
+        await self.emit(INVOICE_PAID, data)
+        await self._ws_broadcast("INVOICE_PAID", data)
 
 
 def register_events(plugin) -> None:
