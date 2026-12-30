@@ -1,0 +1,4 @@
+# xcore fournit déjà fastapi, pydantic, pyyaml et apscheduler.
+sqlalchemy==2.1.10
+alembic==1.20.1
+jinja2==3.1.6

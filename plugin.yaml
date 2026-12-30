@@ -1,7 +1,7 @@
 name: xpay
 version: 0.1.0
-author: ""
-description: Plugin company
+author: traoreera
+description: Paiements et abonnements Stripe, synchronisés avec xlicense.
 framework_version: ">=2.0"
 execution_mode: trusted
 entry_point: src/main.py
@@ -14,6 +14,10 @@ requires:
     version: ">=0.1.0"
   - name: auth
     version: ">=0.1.0"
+
+permissions:
+  - resource: network
+    description: "Sessions de paiement Stripe, via le service ext.xpay"
 
 envconfiguration:
   inject: true

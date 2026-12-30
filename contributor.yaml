@@ -1,0 +1,10 @@
+version: "1"
+project: xpay
+description: "Paiements et abonnements Stripe, synchronisés avec xlicense"
+
+maintainers:
+  - name: traoreera
+    github: traoreera
+    role: Lead Maintainer
+
+contributors: []

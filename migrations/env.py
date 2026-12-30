@@ -1,4 +1,4 @@
-from alembics import context
+from alembic import context
 from src.models import Base
 
 target_metadata = Base.metadata

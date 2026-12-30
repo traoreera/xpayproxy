@@ -14,7 +14,7 @@ Audit xpayproxy :
 from typing import Sequence, Union
 
 import sqlalchemy as sa
-from alembics import op
+from alembic import op
 
 revision: str = "0002_webhook_idempotency_and_stripe_kind"
 down_revision: Union[str, Sequence[str], None] = "0001_initial"
